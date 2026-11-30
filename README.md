@@ -20,6 +20,7 @@ A backend job queue / task scheduler, built incrementally as a daily practice pr
 - Job middleware (`WithMiddleware`): `Logging`, `Recover`, `Timeout(d)` and a `Metrics` collector, or your own wrappers
 - Prometheus metrics at `GET /metrics`: job counts by status, running jobs per type, and run/failure/duration counters via `WithMetrics`
 - CLI (`cmd/jobqueue`): `submit`, `get`, `list`, `cancel`, `retry` against the HTTP API, and `serve` to run a SQLite-backed server
+- Horizontal scaling (`WithSharedStore`): several worker processes share one SQLite file or Postgres DB, claiming jobs under renewable leases (at-least-once; crashed workers' jobs are re-run); `jobqueue serve -shared`
 - Postgres persistence (`OpenPostgres(dsn)`): same `Store` interface, swap-in for SQLite
 - SQLite persistence: typed jobs (`EnqueueJob` + `Register`) survive restarts via `queue.Open(store)`
 

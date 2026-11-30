@@ -63,6 +63,12 @@ type Job struct {
 	RunAt      time.Time // earliest time the job may be dequeued (set when awaiting a retry)
 	Priority   Priority  // higher priority jobs are dequeued first; FIFO within a priority
 
+	// Owner and LeaseUntil are set while a job is running under a shared
+	// store (see WithSharedStore): the worker process that claimed it and when
+	// its claim expires.
+	Owner      string
+	LeaseUntil time.Time
+
 	// Type and Data identify a persistable job: Type names a registered Handler
 	// and Data is its opaque argument. Jobs enqueued with a bare func have an
 	// empty Type and live in memory only.
@@ -130,6 +136,8 @@ type Queue struct {
 	middleware []Middleware // wraps job execution (see WithMiddleware)
 	metrics    *Metrics     // optional collector exported at /metrics (see WithMetrics)
 
+	shared *sharedConfig // non-nil when several processes share the store (see WithSharedStore)
+
 	deadLetter bool
 	maxRetries int
 	baseDelay  time.Duration
@@ -150,6 +158,14 @@ func New(opts ...Option) *Queue {
 // pending so they run again (at-least-once).
 func Open(store Store, opts ...Option) (*Queue, error) {
 	q := New(append(opts, WithStore(store))...)
+	if q.shared != nil {
+		c, ok := store.(Claimer)
+		if !ok {
+			return nil, fmt.Errorf("queue: store %T does not support shared workers (no Claimer)", store)
+		}
+		q.shared.store = c
+		return q, nil // the store, not memory, is the source of truth
+	}
 	jobs, err := store.Load()
 	if err != nil {
 		return nil, fmt.Errorf("load jobs: %w", err)
@@ -234,6 +250,9 @@ func (q *Queue) enqueueJob(typ string, data []byte, p Priority, runAt time.Time)
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
+	if q.shared != nil {
+		return q.sharedInsert(typ, data, p, runAt)
+	}
 	job := &Job{ID: q.next + 1, Type: typ, Data: data, Priority: p, Status: StatusPending, EnqueuedAt: q.now(), RunAt: runAt}
 	if err := q.save(job); err != nil {
 		return 0, fmt.Errorf("persist job: %w", err)
@@ -274,7 +293,7 @@ func (q *Queue) EnqueueWithPriority(payload func() error, p Priority) (int, erro
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
-	q.next++
+	q.allocFuncID()
 	job := &Job{ID: q.next, Payload: payload, Priority: p, Status: StatusPending, EnqueuedAt: q.now()}
 	q.all[job.ID] = job
 	q.jobs = append(q.jobs, job.ID)
@@ -290,7 +309,7 @@ func (q *Queue) EnqueueAt(payload func() error, p Priority, runAt time.Time) (in
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
-	q.next++
+	q.allocFuncID()
 	job := &Job{ID: q.next, Payload: payload, Priority: p, Status: StatusPending, EnqueuedAt: q.now(), RunAt: runAt}
 	q.all[job.ID] = job
 	q.jobs = append(q.jobs, job.ID)
@@ -323,6 +342,9 @@ func (q *Queue) Dequeue() (Job, bool) {
 		if best < 0 || job.Priority > q.all[q.jobs[best]].Priority {
 			best = i
 		}
+	}
+	if best < 0 && q.shared != nil {
+		return q.sharedClaim(now)
 	}
 	if best >= 0 {
 		job := q.all[q.jobs[best]]
@@ -368,6 +390,7 @@ func (q *Queue) Complete(id int, err error) {
 	if job.Status == StatusRunning {
 		q.stopRunning(job.Type)
 	}
+	shared := q.shared != nil && job.Owner != ""
 	switch {
 	case err == nil:
 		job.FinishedAt = now
@@ -377,7 +400,9 @@ func (q *Queue) Complete(id int, err error) {
 		job.Status = StatusPending
 		job.Err = err // last error, visible while awaiting retry
 		job.RunAt = now.Add(q.backoff(job.Attempts))
-		q.jobs = append(q.jobs, job.ID)
+		if !shared {
+			q.jobs = append(q.jobs, job.ID)
+		}
 	default:
 		job.FinishedAt = now
 		job.Status = StatusFailed
@@ -386,11 +411,18 @@ func (q *Queue) Complete(id int, err error) {
 		}
 		job.Err = err
 	}
+	if shared {
+		q.sharedFinish(job)
+		return
+	}
 	q.mustSave(job)
 }
 
 // Get looks up a job by ID and returns a snapshot of its current state.
 func (q *Queue) Get(id int) (Job, bool) {
+	if q.shared != nil {
+		return q.sharedGet(id)
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
@@ -403,6 +435,9 @@ func (q *Queue) Get(id int) (Job, bool) {
 
 // Len returns the number of jobs currently waiting in the queue.
 func (q *Queue) Len() int {
+	if q.shared != nil {
+		return len(q.sharedList(StatusPending))
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return len(q.jobs)
@@ -410,6 +445,9 @@ func (q *Queue) Len() int {
 
 // DeadLetters returns snapshots of all dead-lettered jobs, ordered by ID.
 func (q *Queue) DeadLetters() []Job {
+	if q.shared != nil {
+		return q.sharedList(StatusDead)
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	var out []Job
@@ -426,6 +464,9 @@ func (q *Queue) DeadLetters() []Job {
 // reset, so it gets a fresh set of retries. Jobs enqueued with a bare func
 // cannot be requeued after a restart, but work normally within a process.
 func (q *Queue) Requeue(id int) error {
+	if q.shared != nil {
+		return q.sharedTransition(id, []Status{StatusDead}, StatusPending, "dead")
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	job, ok := q.all[id]
@@ -448,6 +489,9 @@ func (q *Queue) Requeue(id int) error {
 // Discard permanently drops a dead-lettered job from the in-memory queue.
 // The persisted record is kept (marked dead) for auditing.
 func (q *Queue) Discard(id int) error {
+	if q.shared != nil {
+		return errors.New("queue: Discard is not supported with a shared store")
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	job, ok := q.all[id]
@@ -464,6 +508,9 @@ func (q *Queue) Discard(id int) error {
 // List returns snapshots of all known jobs ordered by ID. If status is
 // non-empty only jobs in that status are returned.
 func (q *Queue) List(status Status) []Job {
+	if q.shared != nil {
+		return q.sharedList(status)
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	out := make([]Job, 0, len(q.all))
@@ -479,6 +526,9 @@ func (q *Queue) List(status Status) []Job {
 // Cancel stops a pending job from ever running and marks it cancelled.
 // Running and finished jobs cannot be cancelled.
 func (q *Queue) Cancel(id int) error {
+	if q.shared != nil {
+		return q.sharedTransition(id, []Status{StatusPending}, StatusCancelled, "pending")
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	job, ok := q.all[id]
@@ -503,6 +553,9 @@ func (q *Queue) Cancel(id int) error {
 // Retry puts a failed, dead or cancelled job back in the queue with a fresh
 // set of retries. Other states return an error.
 func (q *Queue) Retry(id int) error {
+	if q.shared != nil {
+		return q.sharedTransition(id, []Status{StatusFailed, StatusDead, StatusCancelled}, StatusPending, "failed, dead or cancelled")
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	job, ok := q.all[id]
@@ -522,4 +575,15 @@ func (q *Queue) Retry(id int) error {
 	q.jobs = append(q.jobs, job.ID)
 	q.mustSave(job)
 	return nil
+}
+
+// allocFuncID advances q.next to a fresh ID for a bare-func job. With a shared
+// store, typed jobs take their IDs from the database, so func jobs (which only
+// exist in this process) count downwards into negative IDs to avoid clashes.
+func (q *Queue) allocFuncID() {
+	if q.shared != nil {
+		q.next--
+		return
+	}
+	q.next++
 }

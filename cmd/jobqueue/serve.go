@@ -23,6 +23,8 @@ func cmdServe(args []string, stdout io.Writer) error {
 	addr := fs.String("addr", ":8080", "listen address")
 	db := fs.String("db", "jobs.db", "SQLite database path")
 	workers := fs.Int("workers", 4, "number of workers")
+	shared := fs.Bool("shared", false, "share the database with other serve processes (lease-based job claiming)")
+	lease := fs.Duration("lease", 30*time.Second, "with -shared: how long a crashed worker can hold a job")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -34,7 +36,11 @@ func cmdServe(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	q, err := queue.Open(store, queue.WithRetry(3, time.Second, 30*time.Second), queue.WithDeadLetter())
+	opts := []queue.Option{queue.WithRetry(3, time.Second, 30*time.Second), queue.WithDeadLetter()}
+	if *shared {
+		opts = append(opts, queue.WithSharedStore("", *lease))
+	}
+	q, err := queue.Open(store, opts...)
 	if err != nil {
 		return err
 	}

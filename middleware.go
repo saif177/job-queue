@@ -33,6 +33,7 @@ func (q *Queue) Execute(job Job) error {
 	if next == nil {
 		return errors.New("job has no payload")
 	}
+	defer q.keepLease(job)()
 	for i := len(q.middleware) - 1; i >= 0; i-- {
 		mw, inner := q.middleware[i], next
 		next = func() error { return mw(job, inner) }
