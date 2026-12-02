@@ -25,8 +25,12 @@ const schema = `CREATE TABLE IF NOT EXISTS jobs (
 	run_at      INTEGER NOT NULL,
 	priority    INTEGER NOT NULL DEFAULT 0,
 	owner       TEXT NOT NULL DEFAULT '',
-	lease_until INTEGER NOT NULL DEFAULT 0
+	lease_until INTEGER NOT NULL DEFAULT 0,
+	idem_key    TEXT NOT NULL DEFAULT ''
 )`
+
+// idemIndex enforces idempotency-key uniqueness; jobs without a key are exempt.
+const idemIndex = `CREATE UNIQUE INDEX IF NOT EXISTS jobs_idem_key ON jobs (idem_key) WHERE idem_key <> ''`
 
 // OpenSQLite opens (creating if needed) the SQLite database at path.
 // Use ":memory:" for a throwaway database.
@@ -51,11 +55,16 @@ func OpenSQLite(path string) (*SQLiteStore, error) {
 		{"priority", "INTEGER NOT NULL DEFAULT 0"},
 		{"owner", "TEXT NOT NULL DEFAULT ''"},
 		{"lease_until", "INTEGER NOT NULL DEFAULT 0"},
+		{"idem_key", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := addColumnIfMissing(db, col.name, col.ddl); err != nil {
 			db.Close()
 			return nil, err
 		}
+	}
+	if _, err := db.Exec(idemIndex); err != nil {
+		db.Close()
+		return nil, err
 	}
 	return &SQLiteStore{sqlClaims{db: db}}, nil
 }

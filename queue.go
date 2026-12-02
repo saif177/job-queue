@@ -1,6 +1,7 @@
 package queue
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"log"
@@ -74,7 +75,19 @@ type Job struct {
 	// empty Type and live in memory only.
 	Type string
 	Data []byte
+
+	// Key is the optional idempotency key the job was enqueued with (see
+	// EnqueueJobKeyed). At most one job exists per key.
+	Key string
 }
+
+var (
+	// ErrDuplicateKey is returned by stores when an idempotency key is taken.
+	ErrDuplicateKey = errors.New("queue: idempotency key already used")
+	// ErrKeyMismatch means an idempotency key was reused for a different
+	// job type or payload.
+	ErrKeyMismatch = errors.New("queue: idempotency key reused with a different job")
+)
 
 // Handler runs a persistable job of a registered type.
 type Handler func(data []byte) error
@@ -121,6 +134,7 @@ type Queue struct {
 	jobs []int // IDs of pending jobs, in FIFO order
 	all  map[int]*Job
 	next int
+	keys map[string]int // idempotency key -> job ID (non-shared mode)
 
 	cronMu sync.Mutex
 	crons  map[string]*cronEntry
@@ -146,7 +160,7 @@ type Queue struct {
 }
 
 func New(opts ...Option) *Queue {
-	q := &Queue{all: make(map[int]*Job), handlers: make(map[string]Handler), now: time.Now}
+	q := &Queue{all: make(map[int]*Job), handlers: make(map[string]Handler), keys: make(map[string]int), now: time.Now}
 	for _, opt := range opts {
 		opt(q)
 	}
@@ -176,6 +190,9 @@ func Open(store Store, opts ...Option) (*Queue, error) {
 			job.Status = StatusPending
 		}
 		q.all[job.ID] = &job
+		if job.Key != "" {
+			q.keys[job.Key] = job.ID
+		}
 		if job.ID > q.next {
 			q.next = job.ID
 		}
@@ -240,27 +257,61 @@ func (q *Queue) EnqueueJobIn(typ string, data []byte, p Priority, delay time.Dur
 	return q.enqueueJob(typ, data, p, q.now().Add(delay))
 }
 
+// EnqueueJobKeyed enqueues a persistable job at most once per idempotency
+// key. If a job with the same key already exists (in any state, including
+// finished) no new job is created: its ID is returned with duplicate=true, so
+// retrying a submission after a timeout is safe. Reusing a key with a
+// different type or data returns ErrKeyMismatch. Keys live as long as their
+// job record (they are persisted with it, and enforced by a unique index in
+// the shared SQL stores); an empty key behaves like EnqueueJobAt.
+func (q *Queue) EnqueueJobKeyed(key, typ string, data []byte, p Priority, runAt time.Time) (id int, duplicate bool, err error) {
+	return q.enqueueJobKeyed(typ, data, p, runAt, key)
+}
+
 func (q *Queue) enqueueJob(typ string, data []byte, p Priority, runAt time.Time) (int, error) {
+	id, _, err := q.enqueueJobKeyed(typ, data, p, runAt, "")
+	return id, err
+}
+
+// dupResult resolves an enqueue that found an existing job with the same key.
+func (q *Queue) dupResult(prev Job, typ string, data []byte) (int, bool, error) {
+	if prev.Type != typ || !bytes.Equal(prev.Data, data) {
+		return 0, false, fmt.Errorf("%w (job %d)", ErrKeyMismatch, prev.ID)
+	}
+	return prev.ID, true, nil
+}
+
+func (q *Queue) enqueueJobKeyed(typ string, data []byte, p Priority, runAt time.Time, key string) (int, bool, error) {
 	if typ == "" {
-		return 0, errors.New("queue: job type must not be empty")
+		return 0, false, errors.New("queue: job type must not be empty")
 	}
 	if !p.Valid() {
-		return 0, fmt.Errorf("queue: invalid priority %d", int(p))
+		return 0, false, fmt.Errorf("queue: invalid priority %d", int(p))
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
 	if q.shared != nil {
-		return q.sharedInsert(typ, data, p, runAt)
+		return q.sharedInsert(typ, data, p, runAt, key)
 	}
-	job := &Job{ID: q.next + 1, Type: typ, Data: data, Priority: p, Status: StatusPending, EnqueuedAt: q.now(), RunAt: runAt}
+	if key != "" {
+		if id, ok := q.keys[key]; ok {
+			if prev, ok := q.all[id]; ok {
+				return q.dupResult(*prev, typ, data)
+			}
+		}
+	}
+	job := &Job{ID: q.next + 1, Type: typ, Data: data, Priority: p, Status: StatusPending, EnqueuedAt: q.now(), RunAt: runAt, Key: key}
 	if err := q.save(job); err != nil {
-		return 0, fmt.Errorf("persist job: %w", err)
+		return 0, false, fmt.Errorf("persist job: %w", err)
 	}
 	q.next++
+	if key != "" {
+		q.keys[key] = job.ID
+	}
 	q.all[job.ID] = job
 	q.jobs = append(q.jobs, job.ID)
-	return job.ID, nil
+	return job.ID, false, nil
 }
 
 // backoff returns the delay before the retry following the given failed attempt (1-based).
@@ -502,6 +553,9 @@ func (q *Queue) Discard(id int) error {
 		return fmt.Errorf("queue: job %d is %s, not dead", id, job.Status)
 	}
 	delete(q.all, id)
+	if job.Key != "" {
+		delete(q.keys, job.Key)
+	}
 	return nil
 }
 

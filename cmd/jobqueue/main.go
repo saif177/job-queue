@@ -2,7 +2,7 @@
 // "serve" command that runs a queue server backed by SQLite.
 //
 //	jobqueue serve  [-addr :8080] [-db jobs.db] [-workers 4]
-//	jobqueue submit [-server URL] [-priority p] [-delay d | -run-at t] [-json] <type> [data]
+//	jobqueue submit [-server URL] [-priority p] [-delay d | -run-at t] [-key k] [-json] <type> [data]
 //	jobqueue get    [-server URL] [-json] <id>
 //	jobqueue list   [-server URL] [-status s] [-json]
 //	jobqueue cancel [-server URL] [-json] <id>
@@ -31,7 +31,7 @@ const usage = `usage: jobqueue <command> [flags] [args]
 
 commands:
   serve    run a queue server (SQLite-backed, with a built-in "echo" job type)
-  submit   submit a job:      submit [-priority low|normal|high] [-delay 30s | -run-at RFC3339] <type> [data]
+  submit   submit a job:      submit [-priority low|normal|high] [-delay 30s | -run-at RFC3339] [-key k] <type> [data]
   get      show one job:      get <id>
   list     list jobs:         list [-status pending|running|succeeded|failed|dead|cancelled]
   cancel   cancel a pending job
@@ -111,12 +111,13 @@ func cmdClient(cmd string, args []string, stdout, stderr io.Writer) error {
 	fs.SetOutput(stderr)
 	server := fs.String("server", defaultServer(), "server base URL")
 	asJSON := fs.Bool("json", false, "print raw JSON")
-	var priority, delay, runAt, status *string
+	var priority, delay, runAt, status, key *string
 	switch cmd {
 	case "submit":
 		priority = fs.String("priority", "", "low, normal or high")
 		delay = fs.String("delay", "", "run after this duration, e.g. 30s")
 		runAt = fs.String("run-at", "", "run at this RFC 3339 time")
+		key = fs.String("key", "", "idempotency key: submitting the same key again returns the original job")
 	case "list":
 		status = fs.String("status", "", "filter by status")
 	}
@@ -147,6 +148,9 @@ func cmdClient(cmd string, args []string, stdout, stderr io.Writer) error {
 		}
 		if *runAt != "" {
 			req["run_at"] = *runAt
+		}
+		if *key != "" {
+			req["idempotency_key"] = *key
 		}
 		body, err := c.do("POST", "/jobs", req)
 		if err != nil {

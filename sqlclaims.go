@@ -16,7 +16,7 @@ type sqlClaims struct {
 	pg bool
 }
 
-const jobCols = `id, type, data, status, err, enqueued_at, started_at, finished_at, attempts, run_at, priority, owner, lease_until`
+const jobCols = `id, type, data, status, err, enqueued_at, started_at, finished_at, attempts, run_at, priority, owner, lease_until, idem_key`
 
 // ph returns the placeholder for the n-th (1-based) argument.
 func (s sqlClaims) ph(n int) string {
@@ -42,14 +42,14 @@ func errText(err error) string {
 }
 
 func (s sqlClaims) save(j Job) error {
-	_, err := s.db.Exec(`INSERT INTO jobs (`+jobCols+`) VALUES (`+s.phs(1, 13)+`)
+	_, err := s.db.Exec(`INSERT INTO jobs (`+jobCols+`) VALUES (`+s.phs(1, 14)+`)
 		ON CONFLICT(id) DO UPDATE SET
 			status=excluded.status, err=excluded.err, started_at=excluded.started_at,
 			finished_at=excluded.finished_at, attempts=excluded.attempts, run_at=excluded.run_at,
 			priority=excluded.priority, owner=excluded.owner, lease_until=excluded.lease_until`,
 		j.ID, j.Type, j.Data, string(j.Status), errText(j.Err), toNanos(j.EnqueuedAt),
 		toNanos(j.StartedAt), toNanos(j.FinishedAt), j.Attempts, toNanos(j.RunAt), int(j.Priority),
-		j.Owner, toNanos(j.LeaseUntil))
+		j.Owner, toNanos(j.LeaseUntil), j.Key)
 	return err
 }
 
@@ -63,7 +63,7 @@ func scanJob(r rowScanner) (Job, error) {
 		prio                               int
 	)
 	if err := r.Scan(&j.ID, &j.Type, &j.Data, &status, &errMsg, &enq, &started, &finished,
-		&j.Attempts, &run, &prio, &j.Owner, &lease); err != nil {
+		&j.Attempts, &run, &prio, &j.Owner, &lease, &j.Key); err != nil {
 		return Job{}, err
 	}
 	j.Priority = Priority(prio)
@@ -105,25 +105,44 @@ func (s sqlClaims) Find(id int) (Job, bool, error) {
 	return j, true, nil
 }
 
+// FindByKey returns the job enqueued with the given idempotency key.
+func (s sqlClaims) FindByKey(key string) (Job, bool, error) {
+	j, err := scanJob(s.db.QueryRow(`SELECT `+jobCols+` FROM jobs WHERE idem_key = `+s.ph(1), key))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Job{}, false, nil
+	}
+	if err != nil {
+		return Job{}, false, err
+	}
+	return j, true, nil
+}
+
 // Insert stores a new job under an ID assigned by the database (one more than
 // the current maximum), so concurrent processes never collide. The assigned
-// ID is returned. A unique-violation race with another inserter is retried.
+// ID is returned. If j.Key is already used, the existing job's ID is returned
+// with ErrDuplicateKey. A unique-violation race with another inserter is retried.
 func (s sqlClaims) Insert(j Job) (int, error) {
 	const attempts = 20
 	var lastErr error
 	for i := 0; i < attempts; i++ {
 		var id int
 		err := s.db.QueryRow(`INSERT INTO jobs (`+jobCols+`)
-			SELECT COALESCE(MAX(id), 0) + 1, `+s.phs(1, 12)+` FROM jobs RETURNING id`,
+			SELECT COALESCE(MAX(id), 0) + 1, `+s.phs(1, 13)+` FROM jobs RETURNING id`,
 			j.Type, j.Data, string(j.Status), errText(j.Err), toNanos(j.EnqueuedAt),
 			toNanos(j.StartedAt), toNanos(j.FinishedAt), j.Attempts, toNanos(j.RunAt), int(j.Priority),
-			j.Owner, toNanos(j.LeaseUntil)).Scan(&id)
+			j.Owner, toNanos(j.LeaseUntil), j.Key).Scan(&id)
 		if err == nil {
 			return id, nil
 		}
 		lastErr = err
 		if !isUniqueViolation(err) {
 			break
+		}
+		if j.Key != "" {
+			// Either the key is taken (report the original job) or we lost an ID race.
+			if prev, ok, ferr := s.FindByKey(j.Key); ferr == nil && ok {
+				return prev.ID, ErrDuplicateKey
+			}
 		}
 	}
 	return 0, lastErr

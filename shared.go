@@ -1,6 +1,7 @@
 package queue
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -18,6 +19,8 @@ type Claimer interface {
 	Store
 	// Insert stores a new job, assigns it a unique ID and returns it.
 	Insert(Job) (int, error)
+	// FindByKey returns the job enqueued with an idempotency key.
+	FindByKey(key string) (Job, bool, error)
 	// Claim atomically leases the best runnable job whose type is in types
 	// (pending and due, or running with an expired lease).
 	Claim(owner string, types []string, now time.Time, lease time.Duration) (Job, bool, error)
@@ -86,12 +89,28 @@ func (q *Queue) Owner() string {
 
 // sharedInsert persists a new job and returns its database-assigned ID.
 // Callers hold q.mu.
-func (q *Queue) sharedInsert(typ string, data []byte, p Priority, runAt time.Time) (int, error) {
-	id, err := q.shared.store.Insert(Job{Type: typ, Data: data, Priority: p, Status: StatusPending, EnqueuedAt: q.now(), RunAt: runAt})
-	if err != nil {
-		return 0, fmt.Errorf("persist job: %w", err)
+func (q *Queue) sharedInsert(typ string, data []byte, p Priority, runAt time.Time, key string) (int, bool, error) {
+	if key != "" {
+		prev, ok, err := q.shared.store.FindByKey(key)
+		if err != nil {
+			return 0, false, fmt.Errorf("lookup key: %w", err)
+		}
+		if ok {
+			return q.dupResult(prev, typ, data)
+		}
 	}
-	return id, nil
+	id, err := q.shared.store.Insert(Job{Type: typ, Data: data, Priority: p, Status: StatusPending, EnqueuedAt: q.now(), RunAt: runAt, Key: key})
+	if errors.Is(err, ErrDuplicateKey) { // lost a race with another process
+		prev, ok, ferr := q.shared.store.FindByKey(key)
+		if ferr != nil || !ok {
+			return 0, false, fmt.Errorf("lookup key: %v", ferr)
+		}
+		return q.dupResult(prev, typ, data)
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("persist job: %w", err)
+	}
+	return id, false, nil
 }
 
 // sharedClaim leases the next runnable job from the store. Only types with a

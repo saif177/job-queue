@@ -27,7 +27,8 @@ const pgSchema = `CREATE TABLE IF NOT EXISTS jobs (
 	run_at      BIGINT NOT NULL,
 	priority    INTEGER NOT NULL DEFAULT 0,
 	owner       TEXT NOT NULL DEFAULT '',
-	lease_until BIGINT NOT NULL DEFAULT 0
+	lease_until BIGINT NOT NULL DEFAULT 0,
+	idem_key    TEXT NOT NULL DEFAULT ''
 )`
 
 // OpenPostgres connects to the database identified by dsn (a URL such as
@@ -50,6 +51,8 @@ func OpenPostgres(dsn string) (*PostgresStore, error) {
 	for _, ddl := range []string{
 		`ALTER TABLE jobs ADD COLUMN IF NOT EXISTS owner TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE jobs ADD COLUMN IF NOT EXISTS lease_until BIGINT NOT NULL DEFAULT 0`,
+		`ALTER TABLE jobs ADD COLUMN IF NOT EXISTS idem_key TEXT NOT NULL DEFAULT ''`,
+		idemIndex,
 	} {
 		if _, err := db.Exec(ddl); err != nil {
 			db.Close()

@@ -2,6 +2,7 @@ package queue
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"time"
@@ -11,6 +12,7 @@ import (
 type jobView struct {
 	ID         int        `json:"id"`
 	Type       string     `json:"type,omitempty"`
+	Key        string     `json:"idempotency_key,omitempty"`
 	Data       string     `json:"data,omitempty"`
 	Status     Status     `json:"status"`
 	Priority   string     `json:"priority"`
@@ -31,7 +33,7 @@ func timePtr(t time.Time) *time.Time {
 
 func toView(j Job) jobView {
 	v := jobView{
-		ID: j.ID, Type: j.Type, Data: string(j.Data), Status: j.Status,
+		ID: j.ID, Type: j.Type, Key: j.Key, Data: string(j.Data), Status: j.Status,
 		Priority: j.Priority.String(), Attempts: j.Attempts, EnqueuedAt: j.EnqueuedAt,
 		StartedAt: timePtr(j.StartedAt), FinishedAt: timePtr(j.FinishedAt), RunAt: timePtr(j.RunAt),
 	}
@@ -44,9 +46,10 @@ func toView(j Job) jobView {
 type submitRequest struct {
 	Type     string `json:"type"`
 	Data     string `json:"data"`
-	Priority string `json:"priority"` // "low", "normal" (default), "high"
-	RunAt    string `json:"run_at"`   // optional RFC 3339 timestamp to schedule the job
-	Delay    string `json:"delay"`    // optional Go duration (e.g. "30s"); exclusive with run_at
+	Priority string `json:"priority"`        // "low", "normal" (default), "high"
+	RunAt    string `json:"run_at"`          // optional RFC 3339 timestamp to schedule the job
+	Key      string `json:"idempotency_key"` // optional; also accepted as the Idempotency-Key header
+	Delay    string `json:"delay"`           // optional Go duration (e.g. "30s"); exclusive with run_at
 }
 
 // HTTPHandler returns an http.Handler exposing the queue over a JSON API:
@@ -139,13 +142,30 @@ func (q *Queue) httpSubmit(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "no handler registered for job type "+strconv.Quote(req.Type))
 		return
 	}
-	id, err := q.EnqueueJobAt(req.Type, []byte(req.Data), p, runAt)
+	key := req.Key
+	if h := r.Header.Get("Idempotency-Key"); h != "" {
+		if key != "" && key != h {
+			writeError(w, http.StatusBadRequest, "idempotency_key and Idempotency-Key header disagree")
+			return
+		}
+		key = h
+	}
+	id, dup, err := q.EnqueueJobKeyed(key, req.Type, []byte(req.Data), p, runAt)
+	if errors.Is(err, ErrKeyMismatch) {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	job, _ := q.Get(id)
 	w.Header().Set("Location", "/jobs/"+strconv.Itoa(id))
+	if dup { // replay of an earlier submission: report the original job
+		w.Header().Set("Idempotent-Replayed", "true")
+		writeJSON(w, http.StatusOK, toView(job))
+		return
+	}
 	writeJSON(w, http.StatusCreated, toView(job))
 }
 
