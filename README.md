@@ -22,6 +22,7 @@ A backend job queue / task scheduler, built incrementally as a daily practice pr
 - CLI (`cmd/jobqueue`): `submit`, `get`, `list`, `cancel`, `retry` against the HTTP API, and `serve` to run a SQLite-backed server
 - Idempotency keys (`EnqueueJobKeyed`, `Idempotency-Key` header, `submit -key`): at most one job per key, persisted and enforced across processes; delivery guarantees documented in [docs/semantics.md](docs/semantics.md)
 - Horizontal scaling (`WithSharedStore`): several worker processes share one SQLite file or Postgres DB, claiming jobs under renewable leases (at-least-once; crashed workers' jobs are re-run); `jobqueue serve -shared`
+- Benchmarks (`go test -bench .`) and an HTTP load generator (`go run ./cmd/loadtest`); results below
 - Postgres persistence (`OpenPostgres(dsn)`): same `Store` interface, swap-in for SQLite
 - SQLite persistence: typed jobs (`EnqueueJob` + `Register`) survive restarts via `queue.Open(store)`
 
@@ -94,3 +95,25 @@ q, _ := queue.Open(store)
 ```
 
 Run the Postgres tests with `JOBQUEUE_POSTGRES_DSN=... go test ./...` (skipped otherwise).
+
+## Benchmarks
+
+Microbenchmarks: `go test -run xxx -bench . -benchtime 2000x`. Load test: `go run ./cmd/loadtest -jobs 5000 -clients 16 -workers 8 [-db file.db]` (in-process server, no-op jobs, submits over HTTP).
+
+Numbers below are from a 4-vCPU cloud container (Go 1.26, SQLite via modernc, 1 ms worker poll). Treat them as orders of magnitude, not guarantees.
+
+| Benchmark | Result |
+| --- | --- |
+| In-memory `Enqueue` | ~290 ns/op (~3.4M/s) |
+| `Dequeue`, backlog 100 / 1,000 / 10,000 | ~1.5 µs / ~15 µs / ~190 µs |
+| End-to-end, 1 / 4 / 16 workers (no-op jobs) | ~1.1 ms / ~0.26 ms / ~0.07 ms per job |
+| SQLite `EnqueueJob` (write-through) | ~1 ms/op (~1,000/s) |
+| HTTP load test, in-memory, 5,000 jobs | ~22k submits/s, ~7.5k jobs/s end to end, POST p50 0.5 ms / p99 4 ms |
+| HTTP load test, SQLite, 2,000 jobs | ~400 submits/s, ~330 jobs/s end to end, POST p50 39 ms / p99 50 ms |
+
+What the numbers say:
+
+- **`Dequeue` is O(pending jobs).** It scans the whole pending list under the queue lock, so deep backlogs (10k+) throttle throughput. A priority heap (or per-priority queues) is the obvious fix.
+- **Durability dominates cost.** Every state change is written through synchronously, so SQLite throughput is ~20x lower than in-memory; batching writes would help at the price of a wider crash window.
+- **Workers poll** (no wakeup on enqueue), so per-job latency with few workers is bounded by the poll interval.
+- Postgres and multi-process (`-shared`) throughput were not benchmarked.
