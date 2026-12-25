@@ -23,6 +23,8 @@ Incremental features, roughly in order. Pick the next unchecked item each sessio
 - [x] At-least-once vs exactly-once semantics doc + idempotency key support
 - [x] Load test + README with benchmarks
 
+<!-- Roadmap complete as of 2026-12-25: every item is checked off. Scheduled runs make no further commits until new items are added. -->
+
 ## Done
 
 - Day 1 (2026-10-22): scaffolded repo, basic in-memory queue + worker pool.
